@@ -195,6 +195,16 @@ maybe_delay_first() ->
 
 route(#delay_key{exchange = Ex}, Deliveries, State) ->
     ExName = Ex#exchange.name,
+    %% For topic-typed delayed exchanges, route via the internal topic
+    %% exchange so the Khepri topic trie is used for matching.
+    %% See https://github.com/rabbitmq/rabbitmq-delayed-message-exchange/discussions/327
+    RouteEx = case rabbit_exchange_type_delayed_message:is_topic_type(Ex) of
+                  true ->
+                      InternalName = rabbit_exchange_type_delayed_message:internal_topic_exchange_name(ExName),
+                      Ex#exchange{name = InternalName, type = topic};
+                  false ->
+                      Ex
+              end,
     lists:map(fun (#delay_entry{delivery = Msg0}) ->
                       Msg1 = case Msg0 of
                                #delivery{message = BasicMessage} ->
@@ -203,7 +213,7 @@ route(#delay_key{exchange = Ex}, Deliveries, State) ->
                                    Msg0
                            end,
                       Msg2 = swap_delay_header(Msg1),
-                      Dests = rabbit_exchange:route(Ex, Msg2),
+                      Dests = rabbit_exchange:route(RouteEx, Msg2),
                       Qs = rabbit_db_queue:get_targets(Dests),
                       _ = rabbit_queue_type:deliver(Qs, Msg2, #{}, stateless),
                       bump_routed_stats(ExName, Qs, State)
@@ -282,6 +292,14 @@ list_exchanges() ->
     rabbit_db_exchange:match(Pattern).
 
 recover_exchange_and_bindings(#exchange{name = XName} = X) ->
+    %% For topic-typed delayed exchanges, ensure the internal topic
+    %% exchange exists and mirror bindings to it.
+    case rabbit_exchange_type_delayed_message:is_topic_type(X) of
+        true ->
+            rabbit_exchange_type_delayed_message:ensure_internal_topic_exchange(X);
+        false ->
+            ok
+    end,
     Bindings = rabbit_binding:list_for_source(XName),
     _ = [rabbit_exchange_type_delayed_message:add_binding(none, X, B)
          || B <- lists:usort(Bindings)],

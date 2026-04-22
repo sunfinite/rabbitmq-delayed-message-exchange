@@ -19,6 +19,7 @@
 
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("rabbit_common/include/rabbit_framing.hrl").
+-include_lib("kernel/include/logger.hrl").
 
 -behaviour(rabbit_exchange_type).
 
@@ -30,6 +31,8 @@
          create/2, delete/2, policy_changed/2,
          add_binding/3, remove_bindings/3, assert_args_equivalence/2]).
 -export([info/1, info/2]).
+-export([internal_topic_exchange_name/1, is_topic_type/1,
+         ensure_internal_topic_exchange/1]).
 
 -define(EXCHANGE(Ex), (exchange_module(Ex))).
 -define(ERL_MAX_T, 4294967295). %% Max timer delay, per Erlang docs.
@@ -54,6 +57,13 @@ route(X = #exchange{name = Name},
                     %% table rabbit_index_route only stores bindings whose source exchange
                     %% is of type direct exchange.
                     rabbit_router:match_routing_key(Name, RKs);
+                rabbit_exchange_type_topic ->
+                    %% Route via the internal topic exchange so the
+                    %% Khepri topic trie projection is used.
+                    %% See https://github.com/rabbitmq/rabbitmq-delayed-message-exchange/discussions/327
+                    InternalName = internal_topic_exchange_name(Name),
+                    rabbit_exchange_type_topic:route(
+                      X#exchange{name = InternalName}, Message, Opts);
                 Mod ->
                     Mod:route(X, Message, Opts)
             end;
@@ -84,13 +94,34 @@ validate_binding(X, B) ->
     ?EXCHANGE(X):validate_binding(X, B).
 create(Serial, X) ->
     ?EXCHANGE(X):create(Serial, X).
-delete(Serial, X) ->
+delete(Serial, X = #exchange{name = Name}) ->
+    case is_topic_type(X) of
+        true ->
+            InternalName = internal_topic_exchange_name(Name),
+            ok = rabbit_khepri:delete(
+                   rabbit_db_exchange:khepri_exchange_path(InternalName));
+        false ->
+            ok
+    end,
     ?EXCHANGE(X):delete(Serial, X).
 policy_changed(X1, X2) ->
     ?EXCHANGE(X1):policy_changed(X1, X2).
-add_binding(Serial, X, B) ->
+add_binding(Serial, X = #exchange{name = Name}, B) ->
+    case is_topic_type(X) of
+        true ->
+            ensure_internal_topic_exchange(X),
+            ok = khepri_put_binding(Name, B);
+        false ->
+            ok
+    end,
     ?EXCHANGE(X):add_binding(Serial, X, B).
-remove_bindings(Serial, X, Bs) ->
+remove_bindings(Serial, X = #exchange{name = Name}, Bs) ->
+    case is_topic_type(X) of
+        true ->
+            [ok = khepri_delete_binding(Name, B) || B <- Bs];
+        false ->
+            ok
+    end,
     ?EXCHANGE(X):remove_bindings(Serial, X, Bs).
 assert_args_equivalence(X, Args) ->
     ?EXCHANGE(X):assert_args_equivalence(X, Args).
@@ -128,4 +159,74 @@ exchange_type(#exchange{arguments = Args}) ->
     case table_lookup(Args, <<"x-delayed-type">>) of
         {_ArgType, Type} -> Type;
         _ -> error
+    end.
+
+%%----------------------------------------------------------------------------
+%% Internal topic exchange helpers
+%%----------------------------------------------------------------------------
+
+%% @doc Returns the name of the internal topic exchange used for topic
+%% routing under Khepri. The Khepri topic trie projection only fires
+%% for exchanges with type=topic, so we create a real topic exchange
+%% and mirror bindings to it.
+-spec internal_topic_exchange_name(rabbit_exchange:name()) ->
+    rabbit_exchange:name().
+internal_topic_exchange_name(#resource{virtual_host = VHost, name = Name}) ->
+    rabbit_misc:r(VHost, exchange,
+                  <<"x-delayed-topic-internal:", Name/binary>>).
+
+-spec is_topic_type(#exchange{}) -> boolean().
+is_topic_type(#exchange{arguments = Args}) ->
+    case table_lookup(Args, <<"x-delayed-type">>) of
+        {_ArgType, <<"topic">>} -> true;
+        _                      -> false
+    end.
+
+ensure_internal_topic_exchange(#exchange{name = Name, durable = Durable}) ->
+    InternalName = internal_topic_exchange_name(Name),
+    case rabbit_exchange:declare(
+           InternalName, topic, Durable, false, true, [], <<"dmx-internal">>) of
+        {ok, _} -> ok;
+        {error, timeout} ->
+            ?LOG_WARNING("Delayed message exchange: "
+                         "timeout declaring internal topic exchange ~s",
+                         [rabbit_misc:rs(InternalName)])
+    end.
+
+%% Write a binding directly to the internal topic exchange's Khepri
+%% route path, triggering the topic trie projection without creating
+%% a customer-visible duplicate binding.
+khepri_put_binding(XName, B) ->
+    InternalB = B#binding{source = internal_topic_exchange_name(XName)},
+    Path = rabbit_db_binding:khepri_route_path(InternalB),
+    case rabbit_khepri:transaction(
+           fun() ->
+                   Set0 = case khepri_tx:get(Path) of
+                              {ok, S} -> S;
+                              _       -> sets:new([{version, 2}])
+                          end,
+                   ok = khepri_tx:put(Path, sets:add_element(InternalB, Set0))
+           end, rw) of
+        ok    -> ok;
+        Error -> Error
+    end.
+
+khepri_delete_binding(XName, B) ->
+    InternalB = B#binding{source = internal_topic_exchange_name(XName)},
+    Path = rabbit_db_binding:khepri_route_path(InternalB),
+    case rabbit_khepri:transaction(
+           fun() ->
+                   case khepri_tx:get(Path) of
+                       {ok, Set0} ->
+                           Set = sets:del_element(InternalB, Set0),
+                           case sets:is_empty(Set) of
+                               true  -> ok = khepri_tx:delete(Path);
+                               false -> ok = khepri_tx:put(Path, Set)
+                           end;
+                       _ ->
+                           ok
+                   end
+           end, rw) of
+        ok    -> ok;
+        Error -> Error
     end.
