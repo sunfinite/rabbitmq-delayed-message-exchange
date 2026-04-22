@@ -24,6 +24,7 @@ groups() ->
                                 wrong_exchange_argument_type,
                                 exchange_argument_type_not_self,
                                 routing_topic,
+                                routing_topic_unbind_stops_routing,
                                 routing_direct,
                                 routing_fanout,
                                 e2e_nodelay,
@@ -114,6 +115,42 @@ routing_topic(Config) ->
     %% all except <<"b.b.c">> should be routed.
     Count = 3,
     routing_test0(Config, BKs, RKs, <<"topic">>, Count).
+
+%% Regression: removing a topic binding must also remove it from the
+%% Khepri topic trie projection, so further publishes do not route.
+routing_topic_unbind_stops_routing(Config) ->
+    Chan = rabbit_ct_client_helpers:open_channel(Config),
+    Ex = make_exchange_name(Config, "1"),
+    Q = make_queue_name(Config, "1"),
+    BK = <<"a.*.c">>,
+    setup_fabric(Chan, make_exchange(Ex, <<"topic">>), make_queue(Q), BK),
+    amqp_channel:call(Chan, #'confirm.select'{}),
+
+    %% Before unbind: message routes.
+    publish_messages(Chan, Ex, <<"a.b.c">>, [0]),
+    amqp_channel:wait_for_confirms_or_die(Chan),
+    #'queue.declare_ok'{message_count = C1} =
+        amqp_channel:call(Chan, make_queue(Q)),
+    ?assertEqual(1, C1),
+
+    #'queue.purge_ok'{} =
+        amqp_channel:call(Chan, #'queue.purge'{queue = Q}),
+    #'queue.unbind_ok'{} =
+        amqp_channel:call(Chan, #'queue.unbind'{queue = Q,
+                                                exchange = Ex,
+                                                routing_key = BK}),
+
+    %% After unbind: no routing.
+    publish_messages(Chan, Ex, <<"a.b.c">>, [0]),
+    amqp_channel:wait_for_confirms_or_die(Chan),
+    #'queue.declare_ok'{message_count = C2} =
+        amqp_channel:call(Chan, make_queue(Q)),
+    ?assertEqual(0, C2),
+
+    amqp_channel:call(Chan, #'exchange.delete'{exchange = Ex}),
+    amqp_channel:call(Chan, #'queue.delete'{queue = Q}),
+    rabbit_ct_client_helpers:close_channel(Chan),
+    ok.
 
 routing_direct(Config) ->
     BKs = [<<"mykey">>],

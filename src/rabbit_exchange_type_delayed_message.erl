@@ -17,6 +17,13 @@
      {requires,    rabbit_registry},
      {enables,     recovery}]}).
 
+-rabbit_boot_step(
+   {{?MODULE, topic_trie_projection},
+    [{description, "exchange type x-delayed-message: Khepri topic trie"},
+     {mfa,         {?MODULE, maybe_register_topic_trie_projection, []}},
+     {requires,    core_initialized},
+     {enables,     recovery}]}).
+
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("rabbit_common/include/rabbit_framing.hrl").
 
@@ -30,6 +37,7 @@
          create/2, delete/2, policy_changed/2,
          add_binding/3, remove_bindings/3, assert_args_equivalence/2]).
 -export([info/1, info/2]).
+-export([maybe_register_topic_trie_projection/0]).
 
 -define(EXCHANGE(Ex), (exchange_module(Ex))).
 -define(ERL_MAX_T, 4294967295). %% Max timer delay, per Erlang docs.
@@ -54,12 +62,22 @@ route(X = #exchange{name = Name},
                     %% table rabbit_index_route only stores bindings whose source exchange
                     %% is of type direct exchange.
                     rabbit_router:match_routing_key(Name, RKs);
+                rabbit_exchange_type_topic ->
+                    %% Rabbit's Khepri topic trie projection filters on
+                    %% type=topic, so it ignores our x-delayed-message
+                    %% bindings. Query our own projection instead.
+                    topic_route(Name, Message);
                 Mod ->
                     Mod:route(X, Message, Opts)
             end;
         _ ->
             []
     end.
+
+topic_route(XName, Message) ->
+    lists:flatmap(
+      fun(RK) -> rabbit_delayed_message_topic_trie:match(XName, RK) end,
+      mc:routing_keys(Message)).
 
 validate(#exchange{arguments = Args} = X) ->
     case table_lookup(Args, <<"x-delayed-type">>) of
@@ -128,4 +146,14 @@ exchange_type(#exchange{arguments = Args}) ->
     case table_lookup(Args, <<"x-delayed-type">>) of
         {_ArgType, Type} -> Type;
         _ -> error
+    end.
+
+%% Called as a boot step. Registers the Khepri topic trie projection
+%% used to route topic-mode delayed messages. A no-op on Mnesia clusters
+%% and on this node if the feature flag is disabled.
+-spec maybe_register_topic_trie_projection() -> ok.
+maybe_register_topic_trie_projection() ->
+    case rabbit_khepri:is_enabled() of
+        true  -> rabbit_delayed_message_topic_trie:register_projection();
+        false -> ok
     end.
